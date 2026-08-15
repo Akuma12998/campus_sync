@@ -1,0 +1,50 @@
+{
+  "app_name": "Campus Sync",
+  "app_type": "hybrid_fullstack mobile-only Expo app with FastAPI backend and MongoDB database",
+  "theme": {
+    "archetype": "ORGANIC & EARTHY / MODERN TECH GRADIENT",
+    "primary_color": "#6366F1",
+    "secondary_color": "#8B5CF6",
+    "accent_color": "#4F46E5",
+    "background_color": "#0F172A",
+    "card_background": "#1E293B",
+    "text_primary": "#F8FAFC",
+    "text_secondary": "#94A3B8",
+    "border_color": "#334155",
+    "forbidden_colors": ["#7351B7", "#1B93A4"]
+  },
+  "typography": {
+    "font_family_heading": "System / San Francisco / Inter",
+    "font_family_body": "System / Inter",
+    "hierarchy": {
+      "H1": "text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight",
+      "H2": "text-2xl sm:text-3xl font-bold tracking-tight",
+      "H3": "text-xl sm:text-2xl font-semibold",
+      "H4": "text-lg sm:text-xl font-semibold",
+      "Body": "text-base sm:text-sm text-slate-300",
+      "Small": "text-xs text-slate-400"
+    }
+  },
+  "visual_enhancers": {
+    "glassmorphism": "backdrop-blur-xl bg-slate-900/80 border border-slate-700/50 shadow-2xl",
+    "gradients": "bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500",
+    "shadows": "shadow-[0_8px_32px_rgba(0,0,0,0.37)]",
+    "border_radius": "rounded-2xl"
+  },
+  "component_structure": {
+    "navigation": "Bottom tab bar for mobile navigation with Home, Timetable, Announcements, Notifications, Profile; Top Header with Brand Campus Sync, Role badge, and Notification bell.",
+    "cards": "Interactive bento-style cards with subtle gradient borders, hover elevation, and clear role-based metadata.",
+    "modals_and_forms": "Shadcn-inspired accessible modals and form inputs for scheduling classes, editing timetable, creating announcements."
+  },
+  "grids_and_layouts": {
+    "dashboard_grid": "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6",
+    "timetable_grid": "flex flex-col space-y-4"
+  },
+  "motion_and_accessibility": {
+    "transitions": "transition-all duration-200 ease-in-out",
+    "hover_states": "hover:scale-[1.02] active:scale-[0.98]",
+    "accessibility": "High contrast ratios, explicit hover text colors, aria labels, and data-testid attributes on all interactive elements."
+  },
+  "image_urls": [],
+  "instructions_to_main_agent": "Ensure all interactive elements have data-testid attributes (e.g. data-testid='login-submit-button', data-testid='class-card'). Maintain strict role-based authorization between Student and Teacher accounts. Ensure backend verifies tokens and roles correctly."
+}
