@@ -29,6 +29,10 @@ Campus Sync is a secure mobile college timetable and communication app connectin
 - Added stable test IDs for core auth, navigation, class, announcement, notification, profile, and form controls.
 - Verified with Python/Expo lint, API curl checks, Expo preview smoke tests, and testing-agent regression (backend 3/3, frontend smoke pass).
 
+## Fixed 2026-08-15 (session 2)
+- Fixed the "Add Class" / "Edit Class" bottom sheet clipping bug: the ScrollView referenced an undefined `styles.modalContent`, leaving it without a bounded card container so the optional description field and Publish button were clipped. Wrapped the ScrollView in the `modal` card and added `modalScrollContent` padding.
+- Verified end-to-end via screenshot tool: teacher can scroll the full form, fill the optional description, publish a class, and see it appear instantly in the dashboard timetable. Lint clean.
+
 ## Prioritized backlog
 - P0: Add native push delivery credentials and Expo notifications integration when the team is ready; keep current in-app notification behavior as the fallback.
 - P1: Add richer metadata selectors for department, section, subject, and classroom instead of the current seeded MVP choices.

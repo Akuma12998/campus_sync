@@ -212,7 +212,14 @@ async def update_class(class_id: str, body: ClassBody, teacher: dict[str, Any] =
     updated = {**body.model_dump(), "updated_at": now_iso()}
     await db.timetable.update_one({"id": class_id}, {"$set": updated})
     kind = "cancelled" if body.status == "cancelled" else "rescheduled"
-    await notify_section(body.section_id, "Class cancelled" if kind == "cancelled" else "Class rescheduled", f"{body.class_date} · {body.start_time} · {body.classroom_id}", kind, class_id)
+    subject = await db.subjects.find_one({"id": body.subject_id}, {"_id": 0, "name": 1})
+    room = await db.classrooms.find_one({"id": body.classroom_id}, {"_id": 0, "name": 1})
+    label = subject["name"] if subject else "Class"
+    room_name = room["name"] if room else body.classroom_id
+    change_message = f"{label} · {body.class_date} · {body.start_time}–{body.end_time} · {room_name}"
+    await notify_section(body.section_id, "Class cancelled" if kind == "cancelled" else "Class rescheduled", change_message, kind, class_id)
+    if existing["section_id"] != body.section_id:
+        await notify_section(existing["section_id"], "Class moved to another section", f"{label} is no longer scheduled for your section.", "rescheduled", class_id)
     saved = {**existing, **updated}
     return await related_class(saved)
 
