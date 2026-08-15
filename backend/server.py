@@ -7,9 +7,12 @@ from typing import Any, Optional
 
 import bcrypt
 import jwt
+import requests
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
@@ -23,6 +26,41 @@ client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
 security = HTTPBearer(auto_error=False)
 logger = logging.getLogger("campus_sync")
+
+STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
+STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+APP_NAME = "campus-sync"
+_storage_key: Optional[str] = None
+
+
+def init_storage() -> str:
+    global _storage_key
+    if _storage_key:
+        return _storage_key
+    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+    resp.raise_for_status()
+    _storage_key = resp.json()["storage_key"]
+    return _storage_key
+
+
+def put_object(path: str, data: bytes, content_type: str) -> dict[str, Any]:
+    key = init_storage()
+    resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=120)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_object(path: str) -> tuple[bytes, str]:
+    global _storage_key
+    key = init_storage()
+    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    if resp.status_code == 503:
+        _storage_key = None
+        key = init_storage()
+        resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
 
 app = FastAPI(title="Campus Sync API")
 api = APIRouter(prefix="/api")
@@ -82,15 +120,37 @@ class RegisterBody(BaseModel):
 
 
 class ClassBody(BaseModel):
-    subject_id: str
-    department_id: str
-    section_id: str
+    course_id: str
     classroom_id: str
     class_date: str
     start_time: str
     end_time: str
     description: str = ""
     status: str = "scheduled"
+
+
+class CourseBody(BaseModel):
+    subject_id: str
+    department_id: str
+    section_id: str
+    classroom_id: Optional[str] = None
+    description: str = ""
+
+
+class MaterialBody(BaseModel):
+    title: str = Field(min_length=1, max_length=140)
+    kind: str = "note"
+    url: str = ""
+    description: str = ""
+    storage_path: str = ""
+    file_name: str = ""
+    content_type: str = ""
+
+
+class StreamPostBody(BaseModel):
+    title: str = Field(min_length=2, max_length=120)
+    message: str = Field(min_length=1, max_length=1000)
+    priority: str = "normal"
 
 
 class AnnouncementBody(BaseModel):
@@ -126,6 +186,53 @@ async def related_class(class_doc: dict[str, Any]) -> dict[str, Any]:
     room = await db.classrooms.find_one({"id": class_doc["classroom_id"]}, {"_id": 0})
     teacher = await db.users.find_one({"id": class_doc["teacher_id"]}, {"_id": 0, "name": 1})
     return {**class_doc, "subject": subject, "department": department, "section": section, "classroom": room, "teacher": teacher}
+
+
+async def enrich_course(course: dict[str, Any]) -> dict[str, Any]:
+    course = {k: v for k, v in course.items() if k != "_id"}
+    subject = await db.subjects.find_one({"id": course["subject_id"]}, {"_id": 0})
+    department = await db.departments.find_one({"id": course["department_id"]}, {"_id": 0})
+    section = await db.sections.find_one({"id": course["section_id"]}, {"_id": 0})
+    room = await db.classrooms.find_one({"id": course.get("classroom_id")}, {"_id": 0}) if course.get("classroom_id") else None
+    teacher = await db.users.find_one({"id": course["teacher_id"]}, {"_id": 0, "name": 1, "email": 1})
+    student_count = await db.users.count_documents({"section_id": course["section_id"], "role": "student"})
+    today = date.today().isoformat()
+    nxt = await db.timetable.find_one({"course_id": course["id"], "status": "scheduled", "class_date": {"$gte": today}}, {"_id": 0}, sort=[("class_date", 1), ("start_time", 1)])
+    next_class = await related_class(nxt) if nxt else None
+    return {**course, "name": subject["name"] if subject else course.get("name", "Course"), "subject": subject, "department": department, "section": section, "classroom": room, "teacher": teacher, "student_count": student_count, "next_class": next_class}
+
+
+async def can_access_course(user: dict[str, Any], course: dict[str, Any]) -> bool:
+    if user["role"] == "teacher":
+        return course["teacher_id"] == user["id"]
+    return course["section_id"] == user.get("section_id")
+
+
+async def get_course_or_403(course_id: str, user: dict[str, Any]) -> dict[str, Any]:
+    course = await db.courses.find_one({"id": course_id}, {"_id": 0})
+    if not course:
+        raise HTTPException(404, "Course not found")
+    if not await can_access_course(user, course):
+        raise HTTPException(403, "You don't have access to this course")
+    return course
+
+
+async def ensure_no_conflict(body: "ClassBody", teacher_id: str, course: dict[str, Any], exclude_id: Optional[str] = None) -> None:
+    if body.start_time >= body.end_time:
+        raise HTTPException(409, "End time must be after the start time.")
+    same_day = await db.timetable.find({"class_date": body.class_date, "status": {"$ne": "cancelled"}}, {"_id": 0}).to_list(500)
+    for row in same_day:
+        if exclude_id and row["id"] == exclude_id:
+            continue
+        if not (body.start_time < row["end_time"] and row["start_time"] < body.end_time):
+            continue
+        window = f"{row['start_time']}–{row['end_time']}"
+        if row["teacher_id"] == teacher_id:
+            raise HTTPException(409, f"You already have a class scheduled {window} that day.")
+        if row["classroom_id"] == body.classroom_id:
+            raise HTTPException(409, f"That classroom is already booked {window} that day.")
+        if row["section_id"] == course["section_id"]:
+            raise HTTPException(409, f"This class/section already has a class {window} that day.")
 
 
 @api.get("/")
@@ -199,22 +306,27 @@ async def timetable(view: str = "week", start: Optional[str] = None, user: dict[
 @api.get("/dashboard")
 async def dashboard(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     today = date.today().isoformat()
-    query = {"class_date": {"$gte": today}, "teacher_id" if user["role"] == "teacher" else "section_id": user["id"] if user["role"] == "teacher" else user["section_id"]}
+    scope = {"teacher_id": user["id"]} if user["role"] == "teacher" else {"section_id": user["section_id"]}
+    query = {"class_date": {"$gte": today}, "status": {"$ne": "cancelled"}, **scope}
     rows = await db.timetable.find(query, {"_id": 0}).sort([("class_date", 1), ("start_time", 1)]).to_list(5)
     notifications = await db.notifications.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(3)
     announcement_query = {"$or": [{"section_id": user.get("section_id")}, {"section_id": "all"}]} if user["role"] == "student" else {"teacher_id": user["id"]}
     announcements = await db.announcements.find(announcement_query, {"_id": 0}).sort("created_at", -1).to_list(3)
-    return {"upcoming": [await related_class(row) for row in rows], "notifications": notifications, "announcements": announcements}
+    courses = await db.courses.find(scope, {"_id": 0}).sort("created_at", 1).to_list(4)
+    return {"upcoming": [await related_class(row) for row in rows], "notifications": notifications, "announcements": announcements, "courses": [await enrich_course(course) for course in courses]}
 
 
 @api.post("/classes")
 async def create_class(body: ClassBody, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, Any]:
-    assignment = await db.teacher_assignments.find_one({"teacher_id": teacher["id"], "department_id": body.department_id, "section_id": body.section_id, "subject_id": body.subject_id}, {"_id": 0})
-    if not assignment:
-        raise HTTPException(403, "You are not assigned to this department, section, and subject")
-    row = {"id": uid("cls"), **body.model_dump(), "teacher_id": teacher["id"], "created_at": now_iso(), "updated_at": now_iso()}
+    course = await db.courses.find_one({"id": body.course_id, "teacher_id": teacher["id"]}, {"_id": 0})
+    if not course:
+        raise HTTPException(403, "You can only schedule classes for your own courses")
+    await ensure_no_conflict(body, teacher["id"], course)
+    row = {"id": uid("cls"), "course_id": course["id"], "subject_id": course["subject_id"], "department_id": course["department_id"], "section_id": course["section_id"], "classroom_id": body.classroom_id, "class_date": body.class_date, "start_time": body.start_time, "end_time": body.end_time, "description": body.description, "status": body.status, "teacher_id": teacher["id"], "created_at": now_iso(), "updated_at": now_iso()}
     await db.timetable.insert_one(row)
-    await notify_section(body.section_id, "New class scheduled", f"{body.class_date} · {body.start_time} · {teacher['name']}", "new_class", row["id"])
+    subject = await db.subjects.find_one({"id": course["subject_id"]}, {"_id": 0, "name": 1})
+    label = subject["name"] if subject else "Class"
+    await notify_section(course["section_id"], "New class scheduled", f"{label} · {body.class_date} · {body.start_time} · {teacher['name']}", "new_class", row["id"])
     return await related_class(row)
 
 
@@ -223,22 +335,158 @@ async def update_class(class_id: str, body: ClassBody, teacher: dict[str, Any] =
     existing = await db.timetable.find_one({"id": class_id}, {"_id": 0})
     if not existing or existing["teacher_id"] != teacher["id"]:
         raise HTTPException(403, "You can only edit your own classes")
-    assignment = await db.teacher_assignments.find_one({"teacher_id": teacher["id"], "department_id": body.department_id, "section_id": body.section_id, "subject_id": body.subject_id}, {"_id": 0})
-    if not assignment:
-        raise HTTPException(403, "You are not assigned to this department, section, and subject")
-    updated = {**body.model_dump(), "updated_at": now_iso()}
+    course = await db.courses.find_one({"id": body.course_id, "teacher_id": teacher["id"]}, {"_id": 0})
+    if not course:
+        raise HTTPException(403, "You can only schedule classes for your own courses")
+    if body.status != "cancelled":
+        await ensure_no_conflict(body, teacher["id"], course, exclude_id=class_id)
+    updated = {"course_id": course["id"], "subject_id": course["subject_id"], "department_id": course["department_id"], "section_id": course["section_id"], "classroom_id": body.classroom_id, "class_date": body.class_date, "start_time": body.start_time, "end_time": body.end_time, "description": body.description, "status": body.status, "updated_at": now_iso()}
     await db.timetable.update_one({"id": class_id}, {"$set": updated})
     kind = "cancelled" if body.status == "cancelled" else "rescheduled"
-    subject = await db.subjects.find_one({"id": body.subject_id}, {"_id": 0, "name": 1})
+    subject = await db.subjects.find_one({"id": course["subject_id"]}, {"_id": 0, "name": 1})
     room = await db.classrooms.find_one({"id": body.classroom_id}, {"_id": 0, "name": 1})
     label = subject["name"] if subject else "Class"
     room_name = room["name"] if room else body.classroom_id
     change_message = f"{label} · {body.class_date} · {body.start_time}–{body.end_time} · {room_name}"
-    await notify_section(body.section_id, "Class cancelled" if kind == "cancelled" else "Class rescheduled", change_message, kind, class_id)
-    if existing["section_id"] != body.section_id:
-        await notify_section(existing["section_id"], "Class moved to another section", f"{label} is no longer scheduled for your section.", "rescheduled", class_id)
+    await notify_section(course["section_id"], "Class cancelled" if kind == "cancelled" else "Class rescheduled", change_message, kind, class_id)
     saved = {**existing, **updated}
     return await related_class(saved)
+
+
+@api.get("/courses")
+async def list_courses(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+    query = {"teacher_id": user["id"]} if user["role"] == "teacher" else {"section_id": user.get("section_id")}
+    rows = await db.courses.find(query, {"_id": 0}).sort("created_at", 1).to_list(200)
+    return [await enrich_course(row) for row in rows]
+
+
+@api.post("/courses")
+async def create_course(body: CourseBody, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, Any]:
+    assignment = await db.teacher_assignments.find_one({"teacher_id": teacher["id"], "department_id": body.department_id, "section_id": body.section_id, "subject_id": body.subject_id}, {"_id": 0})
+    if not assignment:
+        raise HTTPException(403, "You are not assigned to this department, section, and subject")
+    if await db.courses.find_one({"teacher_id": teacher["id"], "subject_id": body.subject_id, "section_id": body.section_id}, {"_id": 0}):
+        raise HTTPException(409, "You already run this course for this class/section")
+    subject = await db.subjects.find_one({"id": body.subject_id}, {"_id": 0})
+    course = {"id": uid("crs"), "name": subject["name"] if subject else "Course", "subject_id": body.subject_id, "department_id": body.department_id, "section_id": body.section_id, "classroom_id": body.classroom_id or None, "description": body.description, "teacher_id": teacher["id"], "created_at": now_iso()}
+    await db.courses.insert_one(course)
+    await notify_section(body.section_id, "New course added", f"{course['name']} is now on your dashboard.", "new_course")
+    return await enrich_course(course)
+
+
+@api.get("/courses/{course_id}")
+async def get_course(course_id: str, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    course = await get_course_or_403(course_id, user)
+    return await enrich_course(course)
+
+
+@api.get("/courses/{course_id}/schedule")
+async def course_schedule(course_id: str, user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+    await get_course_or_403(course_id, user)
+    rows = await db.timetable.find({"course_id": course_id}, {"_id": 0}).sort([("class_date", 1), ("start_time", 1)]).to_list(300)
+    return [await related_class(row) for row in rows]
+
+
+@api.get("/courses/{course_id}/students")
+async def course_students(course_id: str, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    course = await get_course_or_403(course_id, user)
+    students = await db.users.find({"section_id": course["section_id"], "role": "student"}, {"_id": 0, "id": 1, "name": 1, "email": 1}).sort("name", 1).to_list(500)
+    section = await db.sections.find_one({"id": course["section_id"]}, {"_id": 0})
+    return {"section": section, "count": len(students), "students": students}
+
+
+@api.get("/courses/{course_id}/stream")
+async def course_stream(course_id: str, user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+    await get_course_or_403(course_id, user)
+    return await db.announcements.find({"course_id": course_id}, {"_id": 0}).sort("created_at", -1).to_list(200)
+
+
+@api.post("/courses/{course_id}/stream")
+async def create_stream_post(course_id: str, body: StreamPostBody, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, Any]:
+    course = await db.courses.find_one({"id": course_id, "teacher_id": teacher["id"]}, {"_id": 0})
+    if not course:
+        raise HTTPException(403, "You can only post to your own courses")
+    post = {"id": uid("ann"), "title": body.title, "message": body.message, "section_id": course["section_id"], "course_id": course_id, "priority": body.priority, "teacher_id": teacher["id"], "teacher_name": teacher["name"], "created_at": now_iso()}
+    await db.announcements.insert_one(post)
+    await notify_section(course["section_id"], body.title, body.message, "announcement")
+    return {k: v for k, v in post.items() if k != "_id"}
+
+
+@api.get("/courses/{course_id}/materials")
+async def list_materials(course_id: str, user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+    await get_course_or_403(course_id, user)
+    return await db.materials.find({"course_id": course_id}, {"_id": 0}).sort("created_at", -1).to_list(200)
+
+
+@api.post("/courses/{course_id}/materials")
+async def add_material(course_id: str, body: MaterialBody, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, Any]:
+    course = await db.courses.find_one({"id": course_id, "teacher_id": teacher["id"]}, {"_id": 0})
+    if not course:
+        raise HTTPException(403, "You can only add materials to your own courses")
+    material = {"id": uid("mat"), "course_id": course_id, "title": body.title, "kind": body.kind, "url": body.url, "description": body.description, "storage_path": body.storage_path, "file_name": body.file_name, "content_type": body.content_type, "teacher_id": teacher["id"], "teacher_name": teacher["name"], "created_at": now_iso()}
+    await db.materials.insert_one(material)
+    await notify_section(course["section_id"], "New material added", f"{body.title} in {course['name']}", "material")
+    return {k: v for k, v in material.items() if k != "_id"}
+
+
+@api.delete("/materials/{material_id}")
+async def delete_material(material_id: str, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, bool]:
+    material = await db.materials.find_one({"id": material_id}, {"_id": 0})
+    if not material or material["teacher_id"] != teacher["id"]:
+        raise HTTPException(403, "You can only delete your own materials")
+    await db.materials.delete_one({"id": material_id})
+    return {"ok": True}
+
+
+@api.delete("/announcements/{announcement_id}")
+async def delete_announcement(announcement_id: str, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, bool]:
+    announcement = await db.announcements.find_one({"id": announcement_id}, {"_id": 0})
+    if not announcement or announcement.get("teacher_id") != teacher["id"]:
+        raise HTTPException(403, "You can only delete your own posts")
+    await db.announcements.delete_one({"id": announcement_id})
+    return {"ok": True}
+
+
+@api.post("/upload")
+async def upload_file(file: UploadFile = File(...), teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, Any]:
+    data = await file.read()
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(413, "Files must be 15MB or smaller")
+    ext = (file.filename or "file").rsplit(".", 1)[-1].lower() if "." in (file.filename or "") else "bin"
+    path = f"{APP_NAME}/uploads/{teacher['id']}/{uuid.uuid4().hex}.{ext}"
+    content_type = file.content_type or "application/octet-stream"
+    try:
+        result = await run_in_threadpool(put_object, path, data, content_type)
+    except requests.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else 500
+        if code == 402:
+            raise HTTPException(402, "Storage quota reached. Please add balance to continue uploading.")
+        raise HTTPException(502, "Upload failed. Please try again.")
+    return {"storage_path": result["path"], "file_name": file.filename or "file", "content_type": content_type, "size": len(data)}
+
+
+@api.get("/files/{path:path}")
+async def download_file(path: str, token: Optional[str] = Query(None)) -> Response:
+    user = None
+    if token:
+        try:
+            payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+            user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0})
+        except (jwt.PyJWTError, KeyError):
+            user = None
+    if not user:
+        raise HTTPException(401, "Authentication required")
+    material = await db.materials.find_one({"storage_path": path}, {"_id": 0})
+    if not material:
+        raise HTTPException(404, "File not found")
+    course = await db.courses.find_one({"id": material["course_id"]}, {"_id": 0})
+    if not course or not await can_access_course(user, course):
+        raise HTTPException(403, "You don't have access to this file")
+    try:
+        content, content_type = await run_in_threadpool(get_object, path)
+    except requests.HTTPError:
+        raise HTTPException(404, "File not found")
+    return Response(content=content, media_type=content_type, headers={"Content-Disposition": f'inline; filename="{material.get("file_name", "file")}"'})
 
 
 @api.get("/announcements")
@@ -322,6 +570,29 @@ async def seed_extra_students() -> None:
         })
 
 
+async def migrate_courses() -> None:
+    assignments = await db.teacher_assignments.find({}, {"_id": 0}).to_list(1000)
+    for assignment in assignments:
+        if await db.courses.find_one({"teacher_id": assignment["teacher_id"], "subject_id": assignment["subject_id"], "section_id": assignment["section_id"]}, {"_id": 0}):
+            continue
+        subject = await db.subjects.find_one({"id": assignment["subject_id"]}, {"_id": 0})
+        default_room = {"sub_ml": "room_lab2", "sub_nlp": "room_b204"}.get(assignment["subject_id"])
+        await db.courses.insert_one({"id": uid("crs"), "name": subject["name"] if subject else "Course", "subject_id": assignment["subject_id"], "department_id": assignment["department_id"], "section_id": assignment["section_id"], "classroom_id": default_room, "description": "", "teacher_id": assignment["teacher_id"], "created_at": now_iso()})
+    orphans = await db.timetable.find({"course_id": {"$exists": False}}, {"_id": 0}).to_list(1000)
+    for row in orphans:
+        course = await db.courses.find_one({"teacher_id": row["teacher_id"], "subject_id": row["subject_id"], "section_id": row["section_id"]}, {"_id": 0})
+        if course:
+            await db.timetable.update_one({"id": row["id"]}, {"$set": {"course_id": course["id"]}})
+    if await db.materials.count_documents({}) == 0:
+        ml = await db.courses.find_one({"subject_id": "sub_ml"}, {"_id": 0})
+        if ml:
+            teacher = await db.users.find_one({"id": ml["teacher_id"]}, {"_id": 0})
+            teacher_name = teacher["name"] if teacher else "Campus Sync"
+            await db.materials.insert_one({"id": "mat_ml_syllabus", "course_id": ml["id"], "title": "Course Syllabus & Reading List", "kind": "link", "url": "https://scikit-learn.org/stable/user_guide.html", "description": "Reference guide for the semester.", "storage_path": "", "file_name": "", "content_type": "", "teacher_id": ml["teacher_id"], "teacher_name": teacher_name, "created_at": now_iso()})
+            if not await db.announcements.find_one({"id": "ann_ml_welcome"}, {"_id": 0}):
+                await db.announcements.insert_one({"id": "ann_ml_welcome", "title": "Welcome to Machine Learning", "message": "Check the Schedule and Materials tabs. Our first lab covers model evaluation.", "section_id": ml["section_id"], "course_id": ml["id"], "priority": "important", "teacher_id": ml["teacher_id"], "teacher_name": teacher_name, "created_at": now_iso()})
+
+
 app.include_router(api)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -330,6 +601,11 @@ app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"], 
 async def startup() -> None:
     await seed()
     await seed_extra_students()
+    await migrate_courses()
+    try:
+        await run_in_threadpool(init_storage)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Object storage init deferred: %s", exc)
 
 
 @app.on_event("shutdown")

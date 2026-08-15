@@ -30,14 +30,15 @@ Campus Sync is a secure mobile college timetable and communication app connectin
 - Verified with Python/Expo lint, API curl checks, Expo preview smoke tests, and testing-agent regression (backend 3/3, frontend smoke pass).
 
 ## Fixed & shipped 2026-08-15 (session 2)
-- Fixed the Add/Edit Class bottom sheet clipping (undefined `styles.modalContent`); wrapped ScrollView in the `modal` card with `modalScrollContent` padding so description + Publish are reachable.
-- Feature: Class Reminders — dashboard `ReminderCard` computes the next scheduled class from `dashboard.upcoming`, showing a live "Starts in X" countdown (amber highlight when <=30 min) for both teachers and students.
-- Feature: Date Picker — custom cross-platform `CalendarPicker` modal (month grid, prev/next nav, past days disabled) replaces manual date typing in the class form.
-- Feature: Announcement Targeting — `AnnouncementForm` now fetches `metadata.my_sections`, lets teachers pick the exact target section, and adds a normal/important priority toggle; publishing fans out only to that section.
-- Feature: Attendance Peek — class form calls `GET /api/sections/{id}/students` and shows student avatar chips ("N students affected") for the selected section.
-- Backend: `/metadata` returns `my_sections`/`my_subjects` for teachers; new `GET /api/sections/{id}/students` (teacher-only, assignment-checked); seeded 4 extra students into sec_s3a (idempotent); fixed ObjectId leak in `POST /api/announcements`.
-- UX: dashboard greeting skips honorifics (shows "Maya", not "Dr.").
-- Verified: 19/19 backend pytest pass, all 4 features validated by testing agent + screenshots, lint clean.
+- Fixed Add/Edit Class bottom sheet clipping; added Class Reminders card, custom Date Picker calendar, Announcement Targeting (section + priority), and Attendance Peek. Backend added my_sections/my_subjects + /api/sections/{id}/students, +4 seeded students, fixed ObjectId leak. Greeting skips honorifics. 19/19 backend tests passed.
+
+## Shipped 2026-08-15 (session 3) — Classroom platform (Google Classroom + timetable)
+- New Courses layer: teacher creates a course (subject+dept+section); students in that section AUTO-join (membership computed dynamically from section_id, updates if section changes). Classes/timetable entries now carry course_id and derive subject/dept/section from the course — timetable and course schedule share the same data.
+- New "Classes" bottom tab + Home "My Classes" preview. Course detail modal has Stream / Schedule / Materials / Students subtabs.
+- Stream: teacher posts (course-scoped announcements) + delete own; students view + get notified. Schedule: course's classes with teacher add/edit/cancel (cancelled kept, marked). Materials: real file uploads (Emergent Object Storage) + links, teacher add/delete, student view/open. Students: member list with name/email.
+- Conflict detection: create/edit checks teacher, classroom, and section time overlaps on the same date (409 with clear message); end<=start rejected.
+- Backend: courses/materials collections; endpoints for courses + subresources, /upload + /files/{path} (token-guarded, owner/section access), stream, materials, delete routes; dashboard returns courses; idempotent migrate_courses creates a course per teacher_assignment and backfills class course_id + seeds a material and stream post. Object storage via EMERGENT_LLM_KEY (backend only).
+- Authorization: all teacher actions gated by ownership; students strictly read-only on courses/schedules/membership. Verified: 31/31 backend pytest pass; frontend validated (teacher controls + student read-only) by testing agent.
 
 ## Prioritized backlog
 - P0: Add native push delivery credentials and Expo notifications integration when the team is ready; keep current in-app notification behavior as the fallback.
