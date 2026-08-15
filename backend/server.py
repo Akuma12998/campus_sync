@@ -166,7 +166,24 @@ async def metadata(user: dict[str, Any] = Depends(current_user)) -> dict[str, An
     sections = await db.sections.find({}, {"_id": 0}).to_list(100)
     subjects = await db.subjects.find({}, {"_id": 0}).to_list(100)
     classrooms = await db.classrooms.find({}, {"_id": 0}).to_list(100)
-    return {"departments": departments, "sections": sections, "subjects": subjects, "classrooms": classrooms}
+    result: dict[str, Any] = {"departments": departments, "sections": sections, "subjects": subjects, "classrooms": classrooms}
+    if user["role"] == "teacher":
+        assignments = await db.teacher_assignments.find({"teacher_id": user["id"]}, {"_id": 0}).to_list(200)
+        section_ids = {a["section_id"] for a in assignments}
+        subject_ids = {a["subject_id"] for a in assignments}
+        result["my_sections"] = [s for s in sections if s["id"] in section_ids]
+        result["my_subjects"] = [s for s in subjects if s["id"] in subject_ids]
+    return result
+
+
+@api.get("/sections/{section_id}/students")
+async def section_students(section_id: str, teacher: dict[str, Any] = Depends(teacher_only)) -> dict[str, Any]:
+    assigned = await db.teacher_assignments.find_one({"teacher_id": teacher["id"], "section_id": section_id}, {"_id": 0})
+    if not assigned:
+        raise HTTPException(403, "You are not assigned to this section")
+    students = await db.users.find({"section_id": section_id, "role": "student"}, {"_id": 0, "id": 1, "name": 1, "email": 1}).sort("name", 1).to_list(500)
+    section = await db.sections.find_one({"id": section_id}, {"_id": 0})
+    return {"section": section, "count": len(students), "students": students}
 
 
 @api.get("/timetable")
@@ -238,7 +255,7 @@ async def create_announcement(body: AnnouncementBody, teacher: dict[str, Any] = 
     announcement = {"id": uid("ann"), **body.model_dump(), "teacher_id": teacher["id"], "teacher_name": teacher["name"], "created_at": now_iso()}
     await db.announcements.insert_one(announcement)
     await notify_section(body.section_id, body.title, body.message, "announcement")
-    return announcement
+    return {k: v for k, v in announcement.items() if k != "_id"}
 
 
 @api.get("/notifications")
@@ -283,6 +300,28 @@ async def seed() -> None:
     await db.announcements.insert_one({"id": "ann_welcome", "title": "Welcome to Campus Sync", "message": "Your timetable and class updates will appear here automatically.", "section_id": section["id"], "priority": "important", "teacher_id": teacher["id"], "teacher_name": teacher["name"], "created_at": now_iso()})
 
 
+async def seed_extra_students() -> None:
+    extras = [
+        {"id": "usr_s_priya", "name": "Priya Nair"},
+        {"id": "usr_s_diego", "name": "Diego Alvarez"},
+        {"id": "usr_s_sara", "name": "Sara Khan"},
+        {"id": "usr_s_liam", "name": "Liam O'Brien"},
+    ]
+    for index, extra in enumerate(extras):
+        if await db.users.find_one({"id": extra["id"]}, {"_id": 0}):
+            continue
+        await db.users.insert_one({
+            "id": extra["id"],
+            "name": extra["name"],
+            "email": f"{extra['id'].replace('usr_s_', '')}@campussync.app",
+            "password_hash": hash_password("Student123!"),
+            "role": "student",
+            "department_id": "dep_ai",
+            "section_id": "sec_s3a",
+            "created_at": now_iso(),
+        })
+
+
 app.include_router(api)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -290,6 +329,7 @@ app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"], 
 @app.on_event("startup")
 async def startup() -> None:
     await seed()
+    await seed_extra_students()
 
 
 @app.on_event("shutdown")

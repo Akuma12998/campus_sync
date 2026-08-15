@@ -1,0 +1,49 @@
+{
+  "summary": "Backend: 19/19 pytest cases passed after fixing a 500 on POST /api/announcements (same MongoDB _id serialization pattern as classes). Verified auth, role-scoped metadata (teacher gets my_sections/my_subjects, student does not), section students authorization (teacher-assigned=200 with count 5, unassigned=403, student=403), announcement create+targeting+priority=important+notification fan-out, class create/update authorization (unassigned subject/section=403, student=403, editing non-owned class=403), dashboard.upcoming source for reminder card, and push token stub returns pending. Frontend (390x844): teacher next-class reminder card renders with countdown text; Add Class opens date picker (past days disabled), attendance-peek shows 5 student chips, publish button reachable and successfully publishes; announcement form section chips + priority-important toggle publish successfully; student login shows reminder card, no create buttons, and receives fan-out notifications (15 present).",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/announcements", "issue": "500 due to bson ObjectId in response (insert_one mutated the dict with _id, then FastAPI serialized it). FIXED by filtering _id before return.", "priority": "HIGH"}
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Home", "issues": ["Teacher welcome name shows 'Dr.' because it splits on first token of 'Dr. Maya Chen'. Consider using first non-honorific token or full display name."]}
+    ],
+    "react_native_issues": [
+      {"component": "index.tsx JSX inside <View>", "issue": "Recurring RN-web warning: 'Unexpected text node:  . A text node cannot be a child of a <View>.' fired dozens of times during rendering. Caused by stray whitespace/newlines between elements inside <View> (very long single-line JSX in components like Home, ClassCard, Timetable, tabbar, formSummary, peekChip). Reference: /app/frontend/app/index.tsx (lines 58, 61, 63, 64, 65, 66, 67, 69). Wrap literal text in <Text> or remove whitespace between adjacent JSX children."}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_campus_sync_api.py",
+    "/app/test_reports/pytest/pytest_results.xml",
+    "/app/test_reports/ui/teacher_home.jpeg",
+    "/app/test_reports/ui/add_class.jpeg",
+    "/app/test_reports/ui/announcements.jpeg",
+    "/app/test_reports/ui/student_home.jpeg"
+  ],
+  "action_items": [
+    "Audit index.tsx JSX to eliminate 'Unexpected text node' warnings by removing whitespace between adjacent JSX children inside <View> containers (recommend splitting the single-line components onto multiple lines with no bare whitespace).",
+    "Consider trimming honorifics from the Home greeting so 'Dr. Maya Chen' shows 'Maya' or 'Dr. Maya Chen'."
+  ],
+  "critical_code_review_comments": [
+    "MongoDB _id leakage pattern recurred in create_announcement — same class of bug fixed in iteration 1 for create_class. Consider a helper (e.g., `strip_id(doc)`) or exclude _id inside `insert_one` wrappers so future endpoints inheriting this pattern don't 500.",
+    "index.tsx is a single ~100 line file with most components collapsed onto single physical lines; refactor into per-feature files (Auth.tsx, Home.tsx, ClassForm.tsx, AnnouncementForm.tsx, CalendarPicker.tsx) to reduce accidental whitespace text-node bugs and improve readability.",
+    "JWT_SECRET fallback is short (30 bytes) and emits an InsecureKeyLengthWarning; supply a >=32 byte value in prod.",
+    "notify_section uses insert_many which will fail if recipients=[] — guarded correctly; no bug, note only.",
+    "GET /api/timetable relies on user['section_id'] for students; if a student's section_id is missing, MongoDB filter would return unrelated data. Consider requiring section_id for the student branch."
+  ],
+  "updated_files": [
+    "/app/backend/server.py",
+    "/app/backend/tests/test_campus_sync_api.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "success_rate": {"backend": "100% (19/19 after 1 fix)", "frontend": "100% for all 4 new features (reminder, date picker, targeting, attendance peek) + role gating"},
+  "seed_data_creation": "Created TEST_-prefixed class (dated 2099-01-15) and multiple TEST_ann_* announcements during UI + pytest runs. No cleanup endpoint exists; data remains in demo DB but is prefixed for easy identification.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend base URL is https://sync-classes.preview.emergentagent.com (env key EXPO_PUBLIC_BACKEND_URL). Teacher assignments in seed: sec_s3a + sub_ml/sub_nlp/sub_ethics. Seed adds 4 extra students; total 5 in sec_s3a (Alex, Priya, Diego, Sara, Liam). Push delivery mocked (returns 'pending_native_credentials'). If reminder card doesn't show, check dashboard.upcoming has a scheduled class with future date+time.",
+  "rca_of_issue": "RCA: POST /api/announcements returned 500. Reproduction: authenticated teacher POST with a valid announcement body. Root cause: motor's `db.announcements.insert_one(announcement)` mutates the passed dict by adding `_id: ObjectId`. The handler then returned the same dict and FastAPI/pydantic could not serialize bson.ObjectId. Mitigation applied: return a shallow copy that excludes `_id`. This is the identical bug/pattern already fixed in iteration 1 for create_class."
+}

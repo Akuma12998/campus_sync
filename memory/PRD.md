@@ -29,9 +29,15 @@ Campus Sync is a secure mobile college timetable and communication app connectin
 - Added stable test IDs for core auth, navigation, class, announcement, notification, profile, and form controls.
 - Verified with Python/Expo lint, API curl checks, Expo preview smoke tests, and testing-agent regression (backend 3/3, frontend smoke pass).
 
-## Fixed 2026-08-15 (session 2)
-- Fixed the "Add Class" / "Edit Class" bottom sheet clipping bug: the ScrollView referenced an undefined `styles.modalContent`, leaving it without a bounded card container so the optional description field and Publish button were clipped. Wrapped the ScrollView in the `modal` card and added `modalScrollContent` padding.
-- Verified end-to-end via screenshot tool: teacher can scroll the full form, fill the optional description, publish a class, and see it appear instantly in the dashboard timetable. Lint clean.
+## Fixed & shipped 2026-08-15 (session 2)
+- Fixed the Add/Edit Class bottom sheet clipping (undefined `styles.modalContent`); wrapped ScrollView in the `modal` card with `modalScrollContent` padding so description + Publish are reachable.
+- Feature: Class Reminders — dashboard `ReminderCard` computes the next scheduled class from `dashboard.upcoming`, showing a live "Starts in X" countdown (amber highlight when <=30 min) for both teachers and students.
+- Feature: Date Picker — custom cross-platform `CalendarPicker` modal (month grid, prev/next nav, past days disabled) replaces manual date typing in the class form.
+- Feature: Announcement Targeting — `AnnouncementForm` now fetches `metadata.my_sections`, lets teachers pick the exact target section, and adds a normal/important priority toggle; publishing fans out only to that section.
+- Feature: Attendance Peek — class form calls `GET /api/sections/{id}/students` and shows student avatar chips ("N students affected") for the selected section.
+- Backend: `/metadata` returns `my_sections`/`my_subjects` for teachers; new `GET /api/sections/{id}/students` (teacher-only, assignment-checked); seeded 4 extra students into sec_s3a (idempotent); fixed ObjectId leak in `POST /api/announcements`.
+- UX: dashboard greeting skips honorifics (shows "Maya", not "Dr.").
+- Verified: 19/19 backend pytest pass, all 4 features validated by testing agent + screenshots, lint clean.
 
 ## Prioritized backlog
 - P0: Add native push delivery credentials and Expo notifications integration when the team is ready; keep current in-app notification behavior as the fallback.
